@@ -3,6 +3,7 @@ import logging
 from typing import List
 
 from .attribute import TclAttribute, V1SpecAttributeParser
+from ..const import SUPPORTED_CATEGORIES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,7 +41,21 @@ class TclDevice:
 
     @property
     def is_control(self):
-        return self._raw_data['weChatControl']
+        return str(self._raw_data.get('weChatControl', '1'))
+
+    @property
+    def category(self) -> str:
+        """设备品类，统一大写（如 AC）"""
+        return str(self._raw_data.get('category') or '').upper()
+
+    @property
+    def is_supported(self) -> bool:
+        """是否纳入集成管理。
+
+        原实现只认 weChatControl == "1"（微信小程序可控），
+        会把 TCL App 账号下 weChatControl == "0" 的设备（例如部分空调）整台丢弃。
+        """
+        return self.is_control == '1' or self.category in SUPPORTED_CATEGORIES
 
     @property
     def attributes(self) -> List[TclAttribute]:
@@ -62,8 +77,17 @@ class TclDevice:
         # 解析Attribute
         # noinspection PyBroadException
         try:
+            # 先取一次设备快照：既作为初始状态，也用来裁剪本地物模型 fallback
+            snapshot_data = {}
+            try:
+                snapshot_data = await self._client.get_device_snapshot_data(self.id) or {}
+            except Exception:
+                _LOGGER.exception('Tcl device %s snapshot fetch failed', self.id)
+            self._attribute_snapshot_data = snapshot_data
+            allowed_keys = set(snapshot_data.keys()) or None
+
             parser = V1SpecAttributeParser()
-            attributes = await self._client.get_digital_model_from_cache(self)
+            attributes = await self._client.get_digital_model_from_cache(self, allowed_keys=allowed_keys)
 
             _LOGGER.info(
                 'Device %s (productKey=%s) got %d raw attributes',
@@ -90,13 +114,6 @@ class TclDevice:
                         self.id, item.get('name', item.get('identifier', 'unknown'))
                     )
 
-            snapshot_data = await self._client.get_device_snapshot_data(self.id)
-            _LOGGER.debug(
-                'device %s snapshot data fetch successful. data: %s',
-                self.id,
-                json.dumps(snapshot_data)
-            )
-            self._attribute_snapshot_data = snapshot_data
         except Exception:
             _LOGGER.exception('Tcl device %s init failed', self.id)
 

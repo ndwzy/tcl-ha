@@ -13,6 +13,7 @@ _LOGGER = logging.getLogger(__name__)
 READONLY_SENSOR_KEYS = {
     'filterAgePercentage',
     'selfCleanStatus',
+    'currentTemperature',
 }
 
 
@@ -95,6 +96,8 @@ class V1SpecAttributeParser(TclAttributeParser, ABC):
         elif 'int' in data_type or 'double' in data_type or 'float' in data_type:
             if 'unit' in specs:
                 options['native_unit_of_measurement'] = specs['unit']
+                if specs['unit'] in ('℃', '°C'):
+                    options['device_class'] = SensorDeviceClass.TEMPERATURE
             ext['unit'] = specs.get('unit', '')
 
         return TclAttribute(
