@@ -39,6 +39,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     device_signal = threading.Event()
     hass.async_create_background_task(client.listen_devices(devices, device_signal), 'tcl-device-data')
     hass.data[DOMAIN]['signals'].append(device_signal)
+
+    # 轮询兜底：MQTT 推送失败/不被支持时，仍能定期同步设备状态
+    poll_signal = threading.Event()
+    hass.async_create_background_task(data_poller(hass, client, devices, poll_signal), 'tcl-device-poller')
+    hass.data[DOMAIN]['signals'].append(poll_signal)
+
     #轮训获取数据,已废弃
     # device_updater_signal = threading.Event()
     # hass.async_create_background_task(data_updater(hass,account_cfg,client,devices,device_updater_signal), 'tcl-device-data-updater')
@@ -71,6 +77,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 #                 })
 #         refresh_data_time if refresh_data_time > 1 else 1
 #         await asyncio.sleep(refresh_data_time*60)
+
+async def data_poller(hass: HomeAssistant, client: TclClient, targetDevices: List[TclDevice],
+                      signal: threading.Event, interval: int = 60):
+    """
+    轮询兜底刷新设备状态。
+
+    部分设备（如 weChatControl=0 的机型）不保证能在 MQTT 通道收到属性推送，
+    定时拉取 thing/status 可保证实体状态最终一致。
+    """
+    # 启动时稍等，让实体先完成注册
+    await asyncio.sleep(10)
+    while not signal.is_set():
+        for device in targetDevices:
+            if signal.is_set():
+                break
+            try:
+                data = await client.get_device_snapshot_data(device.id)
+                if not data:
+                    continue
+                fire_event(hass, EVENT_DEVICE_DATA_CHANGED, {
+                    'deviceId': device.id,
+                    'attributes': data
+                })
+            except Exception as e:
+                _LOGGER.warning('Device %s poll failed: %s', device.id, e)
+
+        for _ in range(max(interval, 5)):
+            if signal.is_set():
+                return
+            await asyncio.sleep(1)
+
 
 async def token_updater(hass: HomeAssistant, entry: ConfigEntry, signal: threading.Event):
     """

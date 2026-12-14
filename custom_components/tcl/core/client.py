@@ -205,11 +205,15 @@ class TclClient:
             for raw in content['data']:
                 _LOGGER.debug('Device Info: {}'.format(raw))
                 device = TclDevice(self, raw)
-                # 暂时只支持微信小程序可控制设备
-                if device.is_control == "1":
+                # 支持: 微信小程序可控设备(weChatControl=1) + 白名单品类(见 SUPPORTED_CATEGORIES)
+                if device.is_supported:
                     await device.async_init()
                     devices.append(device)
-                # 后续若需支持其他设备需要适配APP下载的设备的配置包.zip文件，若有需要可自行扩充
+                else:
+                    _LOGGER.info(
+                        'Device %s (category=%s) skipped: weChatControl=%s not controlled by miniprogram',
+                        device.id, device.category, device.is_control
+                    )
             return devices
 
     async def get_digital_model(self, productKey: str) -> list:
@@ -233,15 +237,16 @@ class TclClient:
 
             return content['data']['pages']['home']
 
-    async def get_digital_model_from_cache(self, device: TclDevice) -> list:
+    async def get_digital_model_from_cache(self, device: TclDevice, allowed_keys: set = None) -> list:
         """
         获取设备 attributes。
         有本地 fallback 时：先请求 API（主），再用 fallback 补充缺失属性（合并去重）。
         无本地 fallback 时：走 HA Storage 缓存 → API 远程获取 逻辑。
         :param device:
+        :param allowed_keys: 设备快照里真实存在的属性 key，用于裁剪 fallback
         :return:
         """
-        local_attrs = get_fallback_attributes(device.product_key)
+        local_attrs = get_fallback_attributes(device.product_key, device.category)
 
         # 有本地 fallback：API 为主 + fallback 合并，不使用缓存
         if local_attrs:
@@ -254,7 +259,7 @@ class TclClient:
                 )
                 api_attrs = []
 
-            merged = merge_attributes(api_attrs, device.product_key)
+            merged = merge_attributes(api_attrs, device.product_key, device.category, allowed_keys)
             _LOGGER.info(
                 "Device %s (productKey=%s) merged: API=%d, fallback=%d, merged=%d",
                 device.id, device.product_key,

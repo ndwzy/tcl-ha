@@ -40,7 +40,8 @@ STR_TO_CODE = {
     "heat": 4
 }
 REVERSE_STR_TO_CODE = {v: k for k, v in STR_TO_CODE.items()}
-# 新增风扇模式与风速百分比的映射
+
+# 百分比风速机型（windSpeedPercentage 0-100）
 FAN_SPEED_MAP = {
     "自动": 0,
     "低": 20,
@@ -49,9 +50,47 @@ FAN_SPEED_MAP = {
     "高": 75,
     "全速": 100,
 }
-
-# 反向映射，用于从设备返回的百分比查找对应的模式名称
 REVERSE_FAN_SPEED_MAP = {v: k for k, v in FAN_SPEED_MAP.items()}
+
+# 档位风速机型（windSpeed 枚举）
+# 依据云端面板规则推断：2 → 低速风，6 → 高速风，0 → 自动
+WIND_SPEED_LEVEL_MAP = {
+    "自动": 0,
+    "静音": 1,
+    "低": 2,
+    "中低": 3,
+    "中": 4,
+    "中高": 5,
+    "高": 6,
+}
+REVERSE_WIND_SPEED_LEVEL_MAP = {v: k for k, v in WIND_SPEED_LEVEL_MAP.items()}
+
+
+def _to_int(value):
+    """把云端可能返回的 int / str 统一成 int，失败返回 None"""
+    if value is None:
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_float(value):
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _first(data: dict, *keys):
+    """按顺序返回第一个存在的 key 的值"""
+    for key in keys:
+        if key in data and data[key] is not None:
+            return data[key]
+    return None
 
 
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities) -> None:
@@ -62,15 +101,15 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
     entities = []
     for device in devices:
         # 检查设备是否包含空调相关的属性，以此判断是否为空调设备
-        # 注意：这里将属性键改为驼峰命名法以匹配设备数据
         has_climate_attrs = any(
             attr.key in ("powerSwitch", "workMode", "targetTemperature", "windSpeedPercentage") for attr in
             device.attributes)
         if has_climate_attrs:
             # 为该空调设备创建一个"虚拟"的 TclAttribute，用于兼容 TclAbstractEntity 的构造函数
+            display_name = device.name if '空调' in str(device.name) else f"{device.name} 空调"
             climate_attr = TclAttribute(
                 key="climate_control",  # 为气候实体定义一个通用 key
-                display_name=f"{device.name} 空调",  # 气候实体显示名称
+                display_name=display_name,  # 气候实体显示名称
                 platform=Platform.CLIMATE  # 指定平台为 Climate
             )
             entities.append(TclClimateEntity(device, climate_attr))
@@ -91,44 +130,65 @@ class TclClimateEntity(TclAbstractEntity, ClimateEntity):
             | ClimateEntityFeature.TURN_OFF
         # 移除 ClimateEntityFeature.HVAC_MODE，因为您的 HomeAssistant 版本可能不支持此属性
     )
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
-    # 更新风扇模式列表为我们定义的中文名称
-    _attr_fan_modes = list(FAN_SPEED_MAP.keys())
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes = [HVACMode.OFF] + list(MODE_MAP.values())
+    _attr_min_temp = 16
+    _attr_max_temp = 31
+    _attr_target_temperature_step = 0.5
 
     def __init__(self, device: TclDevice, attribute: TclAttribute):
         """初始化空调实体。"""
         # 调用 TclAbstractEntity 的构造函数，它会处理 unique_id、name、device_info 以及事件监听
         super().__init__(device, attribute)
 
-        # TclAbstractEntity 会从 dummy attribute 设置 _attr_name 和 _attr_unique_id，这里无需再次设置
         # 初始化记忆模式，默认给个自动，防止第一次无数据
         self._last_on_mode = HVACMode.AUTO
+        # 风速协议：部分机型上报 windSpeed 档位(0-6)，部分机型上报 windSpeedPercentage 百分比
+        self._fan_protocol = (
+            'level' if _first(device.attribute_snapshot_data, 'windSpeed', 'windSpeedLevel') is not None
+            else 'percent'
+        )
+        # 扫风开关字段名：老机型 verticalWind/horizontalWind，部分机型 verticalSwitch/horizontalSwitch
+        data = device.attribute_snapshot_data
+        self._swing_vertical_key = 'verticalWind' if 'verticalWind' in data else 'verticalSwitch'
+        self._swing_horizontal_key = 'horizontalWind' if 'horizontalWind' in data else 'horizontalSwitch'
+
+    @property
+    def fan_modes(self):
+        """风速列表（按机型协议区分）"""
+        if self._fan_protocol == 'level':
+            return list(WIND_SPEED_LEVEL_MAP.keys())
+        return list(FAN_SPEED_MAP.keys())
+
+    @property
+    def swing_modes(self):
+        """摆动列表"""
+        return [SWING_OFF, SWING_BOTH, SWING_VERTICAL, SWING_HORIZONTAL]
 
     def _update_value(self) -> None:
         """从设备属性数据中更新实体状态。"""
-        # 检查电源开关状态
-        # 注意：这里将属性键改为驼峰命名法以匹配设备数据
-        power = self._device.attribute_snapshot_data.get("powerSwitch")
+        data = self._device.attribute_snapshot_data
+
+        # 电源状态
+        power = data.get("powerSwitch")
         if power is None:
             # 如果 powerSwitch 不存在，可能设备离线或数据未完全加载
             self._attr_available = False
             return
-        else:
-            self._attr_available = True
 
-        # 设置 HVAC 模式
-        # 注意：这里将属性键改为驼峰命名法以匹配设备数据
-        if power in ["off", False, 0]:
+        self._attr_available = True
+
+        # HVAC 模式
+        if power in ["off", False, 0, "0"]:
             self._attr_hvac_mode = HVACMode.OFF
         else:
-            mode = self._device.attribute_snapshot_data.get("workMode")
-            mode_key=REVERSE_STR_TO_CODE.get(mode,0)
+            mode_code = _to_int(data.get("workMode"))
+            mode_key = REVERSE_STR_TO_CODE.get(mode_code, "auto")
             self._attr_hvac_mode = MODE_MAP.get(mode_key, HVACMode.AUTO)
             # 只要不是关机，就实时记录当前模式到记忆变量
             self._last_on_mode = self._attr_hvac_mode
 
-        # 设置 HVAC 动作
+        # HVAC 动作
         if self._attr_hvac_mode == HVACMode.HEAT:
             self._attr_hvac_action = HVACAction.HEATING
         elif self._attr_hvac_mode == HVACMode.COOL:
@@ -142,28 +202,36 @@ class TclClimateEntity(TclAbstractEntity, ClimateEntity):
         else:
             self._attr_hvac_action = HVACAction.IDLE
 
-        # 设置目标温度
-        # 注意：这里将属性键改为驼峰命名法以匹配设备数据
-        self._attr_target_temperature = self._device.attribute_snapshot_data.get("targetTemperature") or 24  # 默认温度为24
-        # 更新当前温度
-        self._attr_current_temperature = self._device.attribute_snapshot_data.get("currentTemperature") or None
-        # 设置风扇模式
-        # 从设备获取实际风速百分比
-        wind_speed_percentage = self._device.attribute_snapshot_data.get("windSpeedPercentage")
-        # 查找最接近的自定义模式名称
-        if wind_speed_percentage is not None:
-            # 找到最接近的预设风速
-            closest_speed = min(FAN_SPEED_MAP.values(), key=lambda x: abs(x - wind_speed_percentage))
-            self._attr_fan_mode = REVERSE_FAN_SPEED_MAP.get(closest_speed, "自动")  # 默认"自动"
-        else:
-            self._attr_fan_mode = "自动"  # 如果数据缺失，默认"自动"
+        # 目标温度
+        target = _to_float(data.get("targetTemperature"))
+        self._attr_native_target_temperature = target if target is not None else 24
 
-        # 更新摆动模式
-        if self._device.attribute_snapshot_data.get("verticalWind") == 1 and self._device.attribute_snapshot_data.get("horizontalWind") == 1:
+        # 当前温度
+        self._attr_native_current_temperature = _to_float(
+            _first(data, "currentTemperature", "indoorTemperature")
+        )
+
+        # 风速
+        if self._fan_protocol == 'level':
+            level = _to_int(_first(data, "windSpeed", "windSpeedLevel"))
+            self._attr_fan_mode = REVERSE_WIND_SPEED_LEVEL_MAP.get(level, "自动")
+        else:
+            percentage = _to_float(data.get("windSpeedPercentage"))
+            if percentage is not None:
+                # 找到最接近的预设风速
+                closest_speed = min(FAN_SPEED_MAP.values(), key=lambda x: abs(x - percentage))
+                self._attr_fan_mode = REVERSE_FAN_SPEED_MAP.get(closest_speed, "自动")
+            else:
+                self._attr_fan_mode = "自动"
+
+        # 摆动模式
+        vertical = _to_int(data.get(self._swing_vertical_key))
+        horizontal = _to_int(data.get(self._swing_horizontal_key))
+        if vertical == 1 and horizontal == 1:
             self._attr_swing_mode = SWING_BOTH
-        elif self._device.attribute_snapshot_data.get("verticalWind") == 1:
+        elif vertical == 1:
             self._attr_swing_mode = SWING_VERTICAL
-        elif self._device.attribute_snapshot_data.get("horizontalWind") == 1:
+        elif horizontal == 1:
             self._attr_swing_mode = SWING_HORIZONTAL
         else:
             self._attr_swing_mode = SWING_OFF
@@ -171,29 +239,21 @@ class TclClimateEntity(TclAbstractEntity, ClimateEntity):
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """设置 HVAC 模式。"""
         if hvac_mode == HVACMode.OFF:
-            # 注意：这里将属性键改为驼峰命名法以匹配设备数据
             self._send_command({"powerSwitch": 0})
         else:
             # 如果当前是关闭状态，先打开电源
-            # 注意：这里将属性键改为驼峰命名法以匹配设备数据
-            if self._device.attribute_snapshot_data.get("powerSwitch") in ["off", False, 0]:
+            if self._device.attribute_snapshot_data.get("powerSwitch") in ["off", False, 0, "0"]:
                 self._send_command({"powerSwitch": 1})
                 await asyncio.sleep(0.5)  # 稍微延迟，确保电源状态已更新
-            # 注意：这里将属性键改为驼峰命名法以匹配设备数据
-            modeKey=REVERSE_MODE_MAP.get(hvac_mode, "auto")
-            self._send_command({"workMode": STR_TO_CODE.get(modeKey, "auto")})
-
-    # Implement one of these methods.
-    # The `turn_on` method should set `hvac_mode` to any other than
-    # `HVACMode.OFF` by optimistically setting it from the service action
-    # handler or with the next state update
+            mode_key = REVERSE_MODE_MAP.get(hvac_mode, "auto")
+            self._send_command({"workMode": STR_TO_CODE.get(mode_key, 0)})
 
     async def async_turn_on(self):
         """Turn the entity on."""
         # 获取记忆模式
         target_mode = self._last_on_mode
 
-        # 安全防御：如果记忆模式是 OFF (极少见)，则强制转为自动或制热
+        # 安全防御：如果记忆模式是 OFF (极少见)，则强制转为自动
         if target_mode == HVACMode.OFF:
             target_mode = HVACMode.AUTO
 
@@ -211,10 +271,17 @@ class TclClimateEntity(TclAbstractEntity, ClimateEntity):
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """设置风扇模式。"""
+        if self._fan_protocol == 'level':
+            level = WIND_SPEED_LEVEL_MAP.get(fan_mode)
+            if level is None:
+                _LOGGER.warning(f"无法识别的风扇模式: {fan_mode}")
+                return
+            self._send_command({"windSpeed": level})
+            return
+
         # 将自定义模式名称转换为对应的风速百分比
         target_speed = FAN_SPEED_MAP.get(fan_mode)
         if target_speed is not None:
-            # 注意：这里将属性键改为驼峰命名法以匹配设备数据
             self._send_command({"windSpeedPercentage": target_speed})
         else:
             _LOGGER.warning(f"无法识别的风扇模式: {fan_mode}")
@@ -223,21 +290,18 @@ class TclClimateEntity(TclAbstractEntity, ClimateEntity):
         """设置目标温度。"""
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp is not None:
-            # 注意：这里将属性键改为驼峰命名法以匹配设备数据
             self._send_command({"targetTemperature": temp})
-
-    @property
-    def swing_modes(self):
-        """摆动列表"""
-        return [SWING_OFF, SWING_BOTH, SWING_VERTICAL, SWING_HORIZONTAL]
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         """设置摆动"""
+        v_key = self._swing_vertical_key
+        h_key = self._swing_horizontal_key
+
         if swing_mode == SWING_OFF:
-            self._send_command({"verticalWind": 0, "horizontalWind": 0})
+            self._send_command({v_key: 0, h_key: 0})
         elif swing_mode == SWING_BOTH:
-            self._send_command({"verticalWind": 1, 'verticalDirection': 1, "horizontalWind": 1, 'horizontalDirection': 1})
+            self._send_command({v_key: 1, 'verticalDirection': 1, h_key: 1, 'horizontalDirection': 1})
         elif swing_mode == SWING_VERTICAL:
-            self._send_command({"verticalWind": 1, 'verticalDirection': 1, "horizontalWind": 0})
+            self._send_command({v_key: 1, 'verticalDirection': 1, h_key: 0})
         elif swing_mode == SWING_HORIZONTAL:
-            self._send_command({"verticalWind": 0, "horizontalWind": 1, 'horizontalDirection': 1})
+            self._send_command({v_key: 0, h_key: 1, 'horizontalDirection': 1})
